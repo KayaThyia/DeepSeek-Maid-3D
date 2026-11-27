@@ -1,0 +1,1303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 2560px; height: 1440px; overflow: hidden; background: transparent; }
+  canvas { display: block; width: 2560px; height: 1440px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+const W = 2560, H = 1440;
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: true });
+
+let FFT = null;
+window.loadAudioData = function(jsonObj) { FFT = jsonObj; };
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function smoothstep(a, b, x) { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function easeOutCubic(t) { t = clamp(t, 0, 1); return 1 - Math.pow(1 - t, 3); }
+function easeOutBack(t) { t = clamp(t, 0, 1); const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+
+// Deterministic PRNG for silky zero-flicker particle fields
+function mulberry32(seed) {
+  return function() {
+    let t = seed += 0x6D2B79F5;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(20261128);
+const BUBBLES = Array.from({length: 75}, () => ({
+  x: rnd() * W, y: rnd() * H, r: 10 + rnd() * 52, spd: 32 + rnd() * 68, ph: rnd() * 6.28, amp: 14 + rnd() * 36
+}));
+const STARS = Array.from({length: 90}, () => ({
+  x: rnd() * W, y: rnd() * H, r: 6 + rnd() * 24, ph: rnd() * 6.28, spd: 1.4 + rnd() * 2.4, gold: rnd() > 0.58
+}));
+const PETALS = Array.from({length: 64}, () => ({
+  x: rnd() * W, y: rnd() * H, sz: 12 + rnd() * 26, vx: 55 + rnd() * 95, vy: 28 + rnd() * 62,
+  rot: rnd() * 6.28, rv: (rnd() - 0.5) * 2.2, col: rnd() > 0.65 ? "#ffe688" : (rnd() > 0.5 ? "#78f0ff" : "#d6c4ff")
+}));
+const FG_BOKEH = Array.from({length: 26}, () => ({
+  x: rnd() * W, y: rnd() * H, r: 24 + rnd() * 78, vx: (rnd() - 0.5) * 24, vy: -18 - rnd() * 36, ph: rnd() * 6.28
+}));
+
+function getAudio(f) {
+  if (!FFT) return { bass: 0.3, bins: new Array(32).fill(0.25) };
+  const idx = clamp(f, 0, FFT.frames - 1);
+  return {
+    bass: FFT.bass[idx] / 100.0,
+    bins: FFT.fft[idx].map(v => v / 100.0)
+  };
+}
+
+function drawFourStar(x, y, r, col, alpha = 1.0, rot = 0) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = col;
+  const ri = r * 0.22;
+  ctx.beginPath();
+  ctx.moveTo(0, -r); ctx.lineTo(ri, -ri); ctx.lineTo(r, 0); ctx.lineTo(ri, ri);
+  ctx.lineTo(0, r); ctx.lineTo(-ri, ri); ctx.lineTo(-r, 0); ctx.lineTo(-ri, -ri);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawSoapBubble(x, y, r, alpha = 0.55) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const g = ctx.createRadialGradient(x - r*0.3, y - r*0.3, r*0.08, x, y, r);
+  g.addColorStop(0, "rgba(255,255,255,0.42)");
+  g.addColorStop(0.68, "rgba(120,232,255,0.12)");
+  g.addColorStop(0.92, "rgba(165,244,255,0.48)");
+  g.addColorStop(1, "rgba(255,255,255,0.0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  // Crisp anime crescent specular highlight
+  ctx.strokeStyle = "rgba(255,255,255,0.75)";
+  ctx.lineWidth = Math.max(1.5, r * 0.065);
+  ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(x, y, r * 0.72, -Math.PI * 0.82, -Math.PI * 0.42); ctx.stroke();
+  ctx.restore();
+}
+
+function drawRoundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawHalftoneCorner(cx, cy, maxR, col) {
+  ctx.save();
+  ctx.fillStyle = col;
+  const step = 34;
+  for (let gx = Math.max(0, cx - maxR); gx <= Math.min(W, cx + maxR); gx += step) {
+    for (let gy = Math.max(0, cy - maxR); gy <= Math.min(H, cy + maxR); gy += step) {
+      const d = Math.hypot(gx - cx, gy - cy);
+      if (d < maxR) {
+        const rr = (1 - d / maxR) * 7.5;
+        if (rr > 0.8) { ctx.beginPath(); ctx.arc(gx, gy, rr, 0, Math.PI * 2); ctx.fill(); }
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function drawContactShadow(cx, cy, rx, ry, alpha = 0.24) {
+  ctx.save();
+  const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, rx);
+  g.addColorStop(0, `rgba(6, 26, 72, ${alpha})`);
+  g.addColorStop(0.6, `rgba(10, 42, 108, ${alpha * 0.45})`);
+  g.addColorStop(1, "rgba(10, 42, 108, 0)");
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(1, ry / rx);
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawSeamlessMarquee(text, y, speedPxPerSec, t, font, fillStyle) {
+  ctx.save();
+  ctx.font = font;
+  ctx.fillStyle = fillStyle;
+  const tw = ctx.measureText(text).width;
+  const stride = Math.max(tw + 180, 600);
+  let x = -((t * speedPxPerSec) % stride);
+  if (x > 0) x -= stride;
+  while (x < W + stride) {
+    ctx.fillText(text, x, y);
+    x += stride;
+  }
+  ctx.restore();
+}
+
+function drawWhaleSilhouette(cx, cy, scale, alpha, col = "#74e8ff") {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  // Graceful streamlined anime whale silhouette
+  ctx.moveTo(-180, 10);
+  ctx.bezierCurveTo(-175, -55, -75, -88, 35, -58);
+  ctx.bezierCurveTo(105, -38, 150, -6, 185, 16);
+  ctx.bezierCurveTo(212, -16, 248, -34, 265, -24);
+  ctx.bezierCurveTo(246, 2, 232, 20, 212, 28);
+  ctx.bezierCurveTo(234, 38, 250, 56, 258, 72);
+  ctx.bezierCurveTo(228, 66, 198, 48, 178, 34);
+  ctx.bezierCurveTo(118, 48, 45, 58, -40, 56);
+  ctx.bezierCurveTo(-125, 54, -182, 42, -180, 10);
+  ctx.closePath();
+  ctx.fill();
+  // Pectoral fin
+  ctx.beginPath();
+  ctx.moveTo(-45, 36);
+  ctx.bezierCurveTo(-20, 88, 32, 92, 54, 68);
+  ctx.bezierCurveTo(26, 62, 6, 48, -4, 36);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSoftBeam(topX, topW, botX, botW, colRgbaPrefix, alpha) {
+  ctx.save();
+  const layers = 4;
+  for (let l = 0; l < layers; l++) {
+    const pad = (l / layers) * 1.1;
+    const tw = topW * (1 + pad);
+    const bw = botW * (1 + pad);
+    const a = alpha * (0.42 / layers);
+    const rg = ctx.createLinearGradient(topX, 0, botX, H * 0.96);
+    rg.addColorStop(0, `${colRgbaPrefix}${a})`);
+    rg.addColorStop(0.55, `${colRgbaPrefix}${a * 0.45})`);
+    rg.addColorStop(1, `${colRgbaPrefix}0)`);
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.moveTo(topX - tw / 2, 0); ctx.lineTo(topX + tw / 2, 0);
+    ctx.lineTo(botX + bw / 2, H); ctx.lineTo(botX - bw / 2, H);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// =========================================================================
+// BACKGROUND SCENES (LAYER = 'bg') — 7 UNIQUELY ART-DIRECTED ANIME PV SETS!
+// =========================================================================
+function drawAct1A_Terminal(f) {
+  const t = f / 30.0;
+  const g = ctx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, "#041028"); g.addColorStop(0.5, "#0a2456"); g.addColorStop(1, "#0d3575");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Subtle blueprint grid & ambient glow behind terminal
+  ctx.strokeStyle = "rgba(86,216,255,0.08)"; ctx.lineWidth = 2;
+  for (let x = 0; x < W; x += 96) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 96) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  const ag = ctx.createRadialGradient(W*0.5, H*0.5, 100, W*0.5, H*0.5, 1180);
+  ag.addColorStop(0, "rgba(52, 180, 255, 0.24)"); ag.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = ag; ctx.fillRect(0, 0, W, H);
+
+  // Floating subtle ocean bubbles & anime stars in background
+  for (let i = 0; i < 18; i++) {
+    const b = BUBBLES[i];
+    const by = H + 60 - ((b.y + t * b.spd * 0.7) % (H + 120));
+    drawSoapBubble(b.x, by, b.r * 0.55, 0.22);
+  }
+  for (let i = 0; i < 26; i++) {
+    const s = STARS[i];
+    drawFourStar(s.x, s.y, s.r * (0.7 + 0.35 * Math.sin(t * s.spd + s.ph)), s.gold ? "#ffe480" : "#70ecff", 0.50);
+  }
+  // Anime PV camera viewfinder corner brackets
+  ctx.save();
+  ctx.strokeStyle = "rgba(110, 232, 255, 0.42)"; ctx.lineWidth = 3;
+  const br = 44, m = 54;
+  [[m, m, 1, 1], [W-m, m, -1, 1], [m, H-m, 1, -1], [W-m, H-m, -1, -1]].forEach(([x, y, sx, sy]) => {
+    ctx.beginPath(); ctx.moveTo(x, y + sy*br); ctx.lineTo(x, y); ctx.lineTo(x + sx*br, y); ctx.stroke();
+  });
+  ctx.font = "700 22px Consolas, monospace"; ctx.fillStyle = "rgba(130, 236, 255, 0.72)";
+  ctx.fillText("REC ●  2560×1440  30FPS  //  DEEPSEEK-MAID PV", 118, 86);
+  ctx.fillText("SCENE 01 // BOOT SEQUENCE", W - 430, 86);
+  ctx.restore();
+
+  // Frosted anime cyber window
+  const sc = 0.92 + 0.08 * easeOutBack(f / 14);
+  ctx.save(); ctx.translate(W/2, H/2); ctx.scale(sc, sc); ctx.translate(-W/2, -H/2);
+  drawRoundRect(272, 286, 2040, 880, 32);
+  ctx.fillStyle = "rgba(2, 10, 28, 0.55)"; ctx.fill();
+  drawRoundRect(260, 270, 2040, 880, 32);
+  const wg = ctx.createLinearGradient(260, 270, 2300, 1150);
+  wg.addColorStop(0, "rgba(7, 22, 56, 0.92)"); wg.addColorStop(1, "rgba(14, 40, 88, 0.88)");
+  ctx.fillStyle = wg; ctx.fill();
+  ctx.strokeStyle = "rgba(96, 236, 255, 0.78)"; ctx.lineWidth = 3.5; ctx.stroke();
+
+  // Window header
+  const dots = ["#ff6c80", "#ffd25c", "#5cf2bc"];
+  dots.forEach((c, idx) => { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(322 + idx*38, 324, 11, 0, Math.PI*2); ctx.fill(); });
+  ctx.font = "700 26px Consolas, monospace"; ctx.fillStyle = "#78ecff";
+  ctx.fillText("DEEPSEEK-MAID // BLENDER 5.4 WORKSPACE", 448, 333);
+  ctx.strokeStyle = "rgba(96,236,255,0.22)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(290, 372); ctx.lineTo(2270, 372); ctx.stroke();
+
+  const blink = (Math.floor(f / 5) % 2 === 0) ? "▌" : "";
+  const cmd1 = "> open deepseek_whale_maid.blend";
+  const n1 = clamp(Math.floor((f - 3) * 1.45), 0, cmd1.length);
+  ctx.font = "700 40px Consolas, monospace"; ctx.fillStyle = "#6cffcc";
+  ctx.fillText(cmd1.slice(0, n1) + (n1 < cmd1.length ? blink : ""), 330, 470);
+
+  if (f >= 30) {
+    ctx.fillStyle = "#c8ecff";
+    ctx.fillText("[INFO] Loading 190-bone rig & anime expressions ........ [OK]", 330, 575);
+  }
+  if (f >= 44) {
+    ctx.font = "800 46px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#ffd66b";
+    ctx.fillText("[WARN] 服务器繁忙，请稍后再试...", 330, 695);
+  }
+  if (f >= 56) {
+    const d = ".".repeat(Math.floor(f / 4) % 4);
+    ctx.fillStyle = "#6ef4ff";
+    ctx.fillText(`[STATUS] 正在深度思考中 (Deep Thinking... 99%)${d} ${blink}`, 330, 815);
+    drawRoundRect(330, 895, 1540, 46, 16);
+    ctx.fillStyle = "rgba(18, 50, 104, 0.85)"; ctx.fill();
+    drawRoundRect(334, 899, 1510, 38, 13);
+    const pg = ctx.createLinearGradient(334, 0, 1844, 0);
+    pg.addColorStop(0, "#2486ff"); pg.addColorStop(1, "#74f6ff");
+    ctx.fillStyle = pg; ctx.fill();
+    ctx.font = "800 40px Consolas, monospace"; ctx.fillStyle = "#fff";
+    ctx.fillText("99%", 1900, 932);
+  }
+  ctx.restore();
+}
+
+function drawAct1BC_DeepSeaSanctuary(f, isWakeup) {
+  const t = f / 30.0;
+  const wakeU = isWakeup ? smoothstep(281, 305, f) : 0.0;
+  // Ocean backdrop smoothly brightens from dreamy deep indigo into radiant sunlit cerulean on Ding!
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  if (wakeU < 0.01) {
+    g.addColorStop(0, "#0b356e"); g.addColorStop(0.45, "#07224d"); g.addColorStop(1, "#030f28");
+  } else {
+    g.addColorStop(0, `rgb(${Math.round(11 + 60*wakeU)}, ${Math.round(53 + 135*wakeU)}, ${Math.round(110 + 138*wakeU)})`);
+    g.addColorStop(0.5, `rgb(${Math.round(7 + 30*wakeU)}, ${Math.round(34 + 86*wakeU)}, ${Math.round(77 + 126*wakeU)})`);
+    g.addColorStop(1, `rgb(${Math.round(3 + 14*wakeU)}, ${Math.round(15 + 42*wakeU)}, ${Math.round(40 + 82*wakeU)})`);
+  }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Ambient underwater caustic dome glow at top surface
+  const sg = ctx.createRadialGradient(W*0.5, -180, 60, W*0.5, 160, 1450);
+  sg.addColorStop(0, `rgba(148, 244, 255, ${0.22 + 0.24 * wakeU})`);
+  sg.addColorStop(0.55, `rgba(54, 178, 255, ${0.10 + 0.12 * wakeU})`);
+  sg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H);
+
+  // Silky soft-feathered volumetric ocean sunbeams descending from surface!
+  for (let i = 0; i < 6; i++) {
+    const bx = 260 + i * 420 + Math.sin(t * 0.45 + i * 1.3) * 75;
+    const bw = 110 + (i % 3) * 55;
+    const a = (0.14 + 0.14 * wakeU) * (0.75 + 0.25 * Math.sin(t * 0.8 + i));
+    drawSoftBeam(bx, bw, bx - 200, bw * 2.1, "rgba(145, 244, 255,", a);
+  }
+
+  // Graceful giant DeepSeek Whale silhouette gliding in the distant ocean depth!
+  const whaleX = 2780 - ((t * 58) % 3200);
+  const whaleY = 460 + Math.sin(t * 0.7) * 32;
+  drawWhaleSilhouette(whaleX, whaleY, 1.55, 0.10 + 0.06 * wakeU, "#8af0ff");
+  drawWhaleSilhouette(((t * 36 + 800) % 3200) - 300, 680 + Math.cos(t * 0.55) * 24, 0.72, 0.07 + 0.05 * wakeU, "#a2f4ff");
+
+  // Giant seamless kinetic typographic watermark gliding behind her (ZERO OVERLAP!)
+  const txt = isWakeup ? "WAKE UP  //  DEEPSEEK-MAID  //  " : "DEEP THINKING  //  99%  //  DEEPSEEK  //  ";
+  drawSeamlessMarquee(txt, 295, 56, t, "900 195px Bahnschrift, Impact, sans-serif", `rgba(140, 238, 255, ${0.075 + 0.045 * wakeU})`);
+
+  // Soft undulating deep-sea caustic ribbon floor waves (100% smooth, ZERO flicker!)
+  ctx.save();
+  for (let w = 0; w < 5; w++) {
+    ctx.strokeStyle = `rgba(110, 236, 255, ${0.15 + 0.08 * wakeU - w * 0.022})`;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    for (let x = 0; x <= W; x += 40) {
+      const y = 980 + w * 92 + Math.sin(x * 0.004 + t * 1.4 + w * 1.1) * 26 + Math.cos(x * 0.0022 - t * 0.9) * 18;
+      if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  // Glowing concentric perspective floor magic/sonar rings beneath box-sit!
+  ctx.translate(W * 0.50, H * (isWakeup ? 0.66 : 0.78));
+  ctx.scale(1, 0.34);
+  for (let r = 0; r < 3; r++) {
+    ctx.save(); ctx.rotate(t * (r % 2 === 0 ? 0.25 : -0.18));
+    ctx.strokeStyle = `rgba(120, 240, 255, ${0.34 + 0.18 * wakeU - r * 0.07})`;
+    ctx.lineWidth = r === 0 ? 7 : 4;
+    ctx.setLineDash(r === 1 ? [36, 22] : (r === 2 ? [12, 18] : []));
+    ctx.beginPath(); ctx.arc(0, 0, 520 + r * 240, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+
+  // Rising soap bubbles & bioluminescent stardust
+  for (let i = 0; i < 48; i++) {
+    const b = BUBBLES[i];
+    const by = H + 80 - ((b.y + t * b.spd) % (H + 160));
+    const bx = b.x + Math.sin(t * 1.2 + b.ph) * b.amp;
+    drawSoapBubble(bx, by, b.r * 0.72, 0.38 + 0.14 * wakeU);
+  }
+  for (let i = 0; i < 28; i++) {
+    const s = STARS[i];
+    const sy = H + 40 - ((s.y + t * 28) % (H + 80));
+    drawFourStar(s.x, sy, s.r * (0.55 + 0.35 * Math.sin(t * s.spd + s.ph)), s.gold ? "#ffe88c" : "#8ef4ff", 0.42 + 0.22 * wakeU);
+  }
+  // Bright radiant wake-up flash burst right at frame 281..298!
+  if (isWakeup && f < 298) {
+    const fu = 1.0 - smoothstep(281, 298, f);
+    ctx.fillStyle = `rgba(220, 250, 255, ${fu * 0.65})`;
+    ctx.fillRect(0, 0, W, H);
+    drawFourStar(W * 0.5, H * 0.42, 760 * fu, "#ffffff", fu * 0.88, (f - 281) * 0.06);
+  }
+}
+
+function drawAct2_BlueArchiveEditorial(f, audio) {
+  const t = (f - 356) / 30.0;
+  // Bright sunlit Blue Archive / Tokyo Magazine pastel-sky editorial palette!
+  const g = ctx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, "#f5fcff"); g.addColorStop(0.45, "#d4f0ff"); g.addColorStop(0.82, "#8fd6ff"); g.addColorStop(1, "#4aa8ff");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Soft sunlit sky clouds drifting gently at horizon
+  ctx.save();
+  for (let c = 0; c < 6; c++) {
+    const cx = ((c * 520 + t * 22) % (W + 420)) - 210;
+    const cy = 960 + (c % 2) * 55;
+    const cg = ctx.createRadialGradient(cx, cy, 40, cx, cy, 280);
+    cg.addColorStop(0, "rgba(255, 255, 255, 0.52)"); cg.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(cx, cy, 280, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // Crisp subtle editorial grid
+  ctx.strokeStyle = "rgba(26, 120, 240, 0.085)"; ctx.lineWidth = 2;
+  for (let x = 0; x < W; x += 88) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 88) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  // Diagonal dynamic cobalt-cyan anime accent ribbons in background
+  ctx.save();
+  ctx.translate(W * 0.5, H * 0.5); ctx.rotate(-0.18);
+  const bgRibbon = ctx.createLinearGradient(-1600, -200, 1600, 200);
+  bgRibbon.addColorStop(0, "rgba(32, 134, 252, 0.14)");
+  bgRibbon.addColorStop(0.5, "rgba(72, 208, 255, 0.22)");
+  bgRibbon.addColorStop(1, "rgba(255, 255, 255, 0.35)");
+  ctx.fillStyle = bgRibbon;
+  ctx.fillRect(-1700, -260 + Math.sin(t * 0.7) * 28, 3400, 420);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.55)";
+  ctx.fillRect(-1700, 185 + Math.sin(t * 0.7) * 28, 3400, 16);
+  ctx.restore();
+
+  drawHalftoneCorner(120, 120, 520, "rgba(22, 118, 242, 0.14)");
+  drawHalftoneCorner(W - 140, H - 140, 560, "rgba(255, 255, 255, 0.45)");
+  // Subtle translucent pastel whale editorial emblem in upper right
+  drawWhaleSilhouette(W - 360, 210 + Math.sin(t * 0.8) * 14, 0.95, 0.14, "#1676f2");
+
+  // Top-left Blue Archive magazine archive stamp
+  ctx.save();
+  drawRoundRect(74, 62, 430, 50, 25);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.72)"; ctx.fill();
+  ctx.strokeStyle = "rgba(24, 120, 244, 0.45)"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.font = "800 22px Consolas, monospace"; ctx.fillStyle = "#1264dc";
+  ctx.fillText("ARCHIVE // DEEPSEEK-MAID 3D", 104, 95);
+  ctx.restore();
+
+  // Giant seamless kinetic parallax editorial typography gliding BEHIND DeepSeek!
+  const label = f < 484 ? "DEEPSEEK  ·  WHALE MAID  ·  " : "360° TURNTABLE  ·  DEEPSEEK  ·  ";
+  drawSeamlessMarquee(label, 420, 88, t, "900 265px Bahnschrift, Impact, sans-serif", "rgba(18, 108, 240, 0.085)");
+  drawSeamlessMarquee("BLENDER 3D  //  190 BONES  //  ANIME RIG  //  ", 1165, -62, t, "900 170px Bahnschrift, Impact, sans-serif", "rgba(255, 255, 255, 0.44)");
+
+  // Sleek circular stage pedestal graphic under her feet (tracks left-of-center framing!)
+  const pedX = W * (f < 484 ? (0.50 - 0.13 * smoothstep(356, 460, f)) : 0.37);
+  drawContactShadow(pedX, 1320, 340, 72, 0.24);
+  ctx.save(); ctx.translate(pedX, 1325); ctx.scale(1, 0.22);
+  ctx.rotate(t * 0.35);
+  ctx.strokeStyle = "rgba(22, 116, 245, 0.44)"; ctx.lineWidth = 10; ctx.setLineDash([42, 20]);
+  ctx.beginPath(); ctx.arc(0, 0, 440, 0, Math.PI * 2); ctx.stroke();
+  ctx.rotate(-t * 0.65);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.88)"; ctx.lineWidth = 6; ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(0, 0, 350, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+
+  // Live 32-band FFT Audio Visualizer dancing delicately along bottom right horizon!
+  ctx.save();
+  const bw = 22, gap = 14, baseW = 32 * (bw + gap);
+  const startX = W - baseW - 96;
+  for (let i = 0; i < 32; i++) {
+    const h = 14 + audio.bins[i] * 145;
+    drawRoundRect(startX + i * (bw + gap), H - 72 - h, bw, h, 8);
+    ctx.fillStyle = i % 4 === 0 ? "rgba(255, 206, 72, 0.78)" : "rgba(24, 126, 248, 0.40)";
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Floating golden & cyan sparkles
+  for (let i = 0; i < 32; i++) {
+    const s = STARS[i];
+    const sy = (s.y + Math.sin(t * 0.9 + s.ph) * 28 + H) % H;
+    drawFourStar(s.x, sy, s.r * (0.7 + 0.3 * Math.sin(t * 2.2 + s.ph)), s.gold ? "#ffcf48" : "#22a8ff", 0.58);
+  }
+}
+
+function drawAct3_KawaiiPopSunburst(f, audio) {
+  const t = (f - 675) / 30.0;
+  // Dreamy Kawaii pastel sky-blue & milky-cream sunburst collage!
+  const g = ctx.createRadialGradient(W*0.5, H*0.48, 120, W*0.5, H*0.48, 1650);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(0.42, "#dcf5ff"); g.addColorStop(0.85, "#8ed8ff"); g.addColorStop(1, "#4aa4f8");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Rotating pastel anime sunburst rays!
+  ctx.save();
+  ctx.translate(W * 0.5, H * 0.48);
+  ctx.rotate(t * 0.14);
+  const rays = 20;
+  for (let i = 0; i < rays; i++) {
+    const a0 = (i / rays) * Math.PI * 2;
+    const a1 = a0 + Math.PI / rays;
+    ctx.fillStyle = i % 2 === 0 ? "rgba(255, 255, 255, 0.38)" : "rgba(42, 148, 255, 0.09)";
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 1900, a0, a1); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  // Cute manga halftone dot corners!
+  drawHalftoneCorner(90, 90, 460, "rgba(38, 142, 252, 0.14)");
+  drawHalftoneCorner(W - 90, H - 90, 480, "rgba(255, 200, 74, 0.18)");
+  drawHalftoneCorner(W - 90, 90, 360, "rgba(255, 255, 255, 0.48)");
+
+  // Subtle seamless background ticker behind close-up
+  drawSeamlessMarquee("EXPRESSIONS  ·  ARKIT 52  ·  KAWAII FACE  ·  ", 220, 60, t, "900 130px Bahnschrift, Impact, sans-serif", "rgba(26, 130, 248, 0.065)");
+
+  // Cute pulsing comic rings synced to 128 BPM bass!
+  const pulse = 1.0 + audio.bass * 0.08;
+  ctx.save(); ctx.translate(W*0.5, H*0.48); ctx.scale(pulse, pulse);
+  ctx.save(); ctx.rotate(-t * 0.18);
+  ctx.strokeStyle = "rgba(38, 146, 255, 0.28)"; ctx.lineWidth = 6; ctx.setLineDash([28, 20]);
+  ctx.beginPath(); ctx.arc(0, 0, 560, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255, 202, 72, 0.48)"; ctx.lineWidth = 4; ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(0, 0, 645, 0, Math.PI * 2); ctx.stroke();
+  // Orbiting 4-point gems on ring
+  for (let d = 0; d < 6; d++) {
+    const a = d * Math.PI / 3 + t * 0.22;
+    drawFourStar(Math.cos(a)*645, Math.sin(a)*645, 22, d % 2 === 0 ? "#ffcf4d" : "#28a6ff", 0.85, a);
+  }
+  ctx.restore();
+
+  // Playful pastel floating stars, hearts & musical notes around edges (never cluttering center face!)
+  ctx.save();
+  for (let i = 0; i < 34; i++) {
+    const s = STARS[i + 20];
+    if (Math.hypot(s.x - W*0.5, s.y - H*0.5) < 560) continue;
+    const sy = s.y + Math.sin(t * 1.6 + s.ph) * 24;
+    if (i % 6 === 0) {
+      ctx.font = "900 56px 'Noto Sans SC', sans-serif";
+      ctx.fillStyle = "rgba(32, 132, 248, 0.38)";
+      ctx.fillText("♪", s.x, sy);
+    } else if (i % 6 === 3) {
+      ctx.font = "900 44px 'Noto Sans SC', sans-serif";
+      ctx.fillStyle = "rgba(255, 138, 176, 0.42)";
+      ctx.fillText("♥", s.x, sy);
+    } else {
+      drawFourStar(s.x, sy, s.r * 1.15, s.gold ? "#ffcf4d" : "#34b2ff", 0.62, t * 0.4);
+    }
+  }
+  // Crisp anime magazine thin inner border frame
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.82)"; ctx.lineWidth = 5;
+  drawRoundRect(34, 34, W - 68, H - 68, 28); ctx.stroke();
+  ctx.restore();
+}
+
+function drawAct4_SpeedHorizon(f, audio) {
+  const t = (f - 1125) / 30.0;
+  const isSprint = (f >= 1266 && f < 1434);
+  const isJump   = (f >= 1434);
+
+  // Sky gradient shifts dynamically: fresh azure (Walk) -> electric cobalt (Sprint) -> bright airy sky (Jump)!
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  if (isSprint) {
+    g.addColorStop(0, "#08225c"); g.addColorStop(0.55, "#1966d8"); g.addColorStop(1, "#06163e");
+  } else if (isJump) {
+    g.addColorStop(0, "#50bfff"); g.addColorStop(0.55, "#daf6ff"); g.addColorStop(1, "#267ae6");
+  } else {
+    g.addColorStop(0, "#cceeff"); g.addColorStop(0.55, "#78ccff"); g.addColorStop(1, "#1c68d4");
+  }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  const horY = isJump ? 1040 : 880;
+  // Radiant anime horizon sky-sun / cyber-moon orb + atmospheric glow!
+  const sunY = horY - 120;
+  const sunG = ctx.createRadialGradient(W*0.5, sunY, 40, W*0.5, sunY, 720);
+  sunG.addColorStop(0, isSprint ? "rgba(110, 242, 255, 0.55)" : "rgba(255, 255, 255, 0.72)");
+  sunG.addColorStop(0.38, isSprint ? "rgba(42, 168, 255, 0.24)" : "rgba(165, 236, 255, 0.34)");
+  sunG.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = sunG; ctx.fillRect(0, 0, W, horY + 80);
+
+  // Stylized drifting Makoto-Shinkai anime clouds in upper sky!
+  ctx.save();
+  for (let c = 0; c < 7; c++) {
+    const cx = ((c * 460 - t * (isSprint ? 190 : 48) + 4000) % (W + 600)) - 300;
+    const cy = 220 + (c % 3) * 145;
+    const rw = 210 + (c % 3) * 70;
+    ctx.fillStyle = isSprint ? "rgba(130, 224, 255, 0.16)" : "rgba(255, 255, 255, 0.46)";
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rw, 34, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx - rw*0.35, cy - 18, rw*0.55, 28, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + rw*0.32, cy - 12, rw*0.48, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Futuristic coastal Tokyo-Bay anime skyline & live FFT horizon equalizer bars!
+  ctx.save();
+  ctx.fillStyle = isSprint ? "rgba(12, 54, 152, 0.58)" : "rgba(24, 106, 218, 0.24)";
+  const bldgCount = 32;
+  const bw = W / bldgCount;
+  for (let i = 0; i < bldgCount; i++) {
+    const baseH = 42 + ((i * 73 + 29) % 135);
+    const fftBoost = audio.bins[i] * 78;
+    const bh = baseH + fftBoost;
+    ctx.fillRect(i * bw + 6, horY - bh, bw - 12, bh);
+    // Tiny lit cyan window strip at top of building
+    ctx.fillStyle = isSprint ? "rgba(116, 244, 255, 0.52)" : "rgba(255, 255, 255, 0.45)";
+    ctx.fillRect(i * bw + 12, horY - bh + 8, bw - 24, 5);
+    ctx.fillStyle = isSprint ? "rgba(12, 54, 152, 0.58)" : "rgba(24, 106, 218, 0.24)";
+  }
+  // Glowing horizon laser hairline
+  ctx.fillStyle = isSprint ? "rgba(110, 244, 255, 0.85)" : "rgba(255, 255, 255, 0.82)";
+  ctx.fillRect(0, horY - 2, W, 4);
+  ctx.restore();
+
+  // Perspective cyber-ocean horizon grid rushing cleanly beneath her!
+  const speed = isSprint ? 6.5 : 2.2;
+  ctx.save();
+  const fg = ctx.createLinearGradient(0, horY, 0, H);
+  fg.addColorStop(0, isSprint ? "rgba(18, 72, 185, 0.78)" : "rgba(38, 128, 240, 0.60)");
+  fg.addColorStop(1, isSprint ? "rgba(5, 20, 62, 0.96)" : "rgba(12, 48, 122, 0.88)");
+  ctx.fillStyle = fg; ctx.fillRect(0, horY, W, H - horY);
+
+  ctx.strokeStyle = isSprint ? "rgba(104, 240, 255, 0.48)" : "rgba(255, 255, 255, 0.48)";
+  ctx.lineWidth = 2.5;
+  for (let i = -10; i <= 10; i++) {
+    ctx.beginPath(); ctx.moveTo(W/2 + i * 95, horY); ctx.lineTo(W/2 + i * 440, H); ctx.stroke();
+  }
+  for (let k = 0; k < 12; k++) {
+    const p = ((k / 12) + (t * speed * 0.25)) % 1.0;
+    const yy = horY + Math.pow(p, 2.2) * (H - horY);
+    ctx.globalAlpha = clamp(p * 1.4, 0, 0.78);
+    ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(W, yy); ctx.stroke();
+  }
+  ctx.restore();
+
+  // Sleek outer-edge anime kinetic HUD pill (far top-left, never touching character!)
+  ctx.save();
+  const modeTag = isJump ? "LOCOMOTION // JUMP APEX" : (isSprint ? "LOCOMOTION // FULL SPRINT" : "LOCOMOTION // DAILY WALK");
+  drawRoundRect(74, 62, 400, 48, 24);
+  ctx.fillStyle = isSprint ? "rgba(10, 36, 98, 0.65)" : "rgba(255, 255, 255, 0.68)"; ctx.fill();
+  ctx.strokeStyle = isSprint ? "rgba(100, 240, 255, 0.65)" : "rgba(28, 122, 244, 0.45)"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.font = "800 22px Consolas, monospace";
+  ctx.fillStyle = isSprint ? "#8ef4ff" : "#105ed4";
+  ctx.fillText(modeTag, 102, 94);
+  ctx.restore();
+
+  // Sprint: Dynamic Anime Manga Radial Speedlines!
+  if (isSprint) {
+    ctx.save();
+    for (let i = 0; i < 48; i++) {
+      const a = (i / 48) * Math.PI * 2 + Math.sin(i * 3.1) * 0.04;
+      const rIn = 680 + ((i * 97 + f * 38) % 340);
+      ctx.strokeStyle = i % 3 === 0 ? "rgba(120, 244, 255, 0.46)" : "rgba(255, 255, 255, 0.30)";
+      ctx.lineWidth = 3 + (i % 4);
+      ctx.beginPath();
+      ctx.moveTo(W/2 + Math.cos(a) * rIn, H/2 + Math.sin(a) * rIn);
+      ctx.lineTo(W/2 + Math.cos(a) * 1800, H/2 + Math.sin(a) * 1800);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // Jump: Uplifting floating skyward chevrons & cloud sparkles!
+  if (isJump) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.52)"; ctx.lineWidth = 8; ctx.lineCap = "round";
+    for (let k = 0; k < 6; k++) {
+      const cy = H - ((k * 260 + t * 320) % (H + 200));
+      const xPos = k % 2 === 0 ? 340 : W - 340;
+      ctx.beginPath(); ctx.moveTo(xPos - 75, cy + 40); ctx.lineTo(xPos, cy); ctx.lineTo(xPos + 75, cy + 40); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawContactShadow(W * 0.50, 1295, isJump ? 220 : 300, isJump ? 42 : 62, isJump ? 0.16 : 0.28);
+}
+
+function drawAct5_ConcertPVClimax(f, audio) {
+  const t = (f - 1575) / 30.0;
+  const isRhythm = (f >= 1856);
+  // Rich Hololive / Project Sekai Deep-Sea Starlight Concert Sky!
+  const g = ctx.createRadialGradient(W*0.5, H*0.44, 80, W*0.5, H*0.44, 1680);
+  if (isRhythm) {
+    g.addColorStop(0, "#265cd2"); g.addColorStop(0.45, "#12246a"); g.addColorStop(1, "#050a22");
+  } else {
+    g.addColorStop(0, "#1e66cc"); g.addColorStop(0.48, "#0a2a68"); g.addColorStop(1, "#030c24");
+  }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Flowing multi-hue underwater starlight aurora ribbons!
+  ctx.save();
+  const blobs = [
+    [W*0.22 + Math.sin(t*0.7)*180, H*0.26 + Math.cos(t*0.5)*90, 720, "rgba(56, 232, 255, 0.36)"],
+    [W*0.78 + Math.cos(t*0.6)*180, H*0.30 + Math.sin(t*0.8)*90, 700, isRhythm ? "rgba(235, 112, 255, 0.36)" : "rgba(138, 128, 255, 0.32)"],
+    [W*0.50, H*0.86, 980, "rgba(42, 188, 255, 0.34)"]
+  ];
+  blobs.forEach(([bx, by, br, col]) => {
+    const bg = ctx.createRadialGradient(bx, by, 20, bx, by, br);
+    bg.addColorStop(0, col); bg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  });
+
+  // Twinkling deep-space concert bokeh & shooting star streaks!
+  for (let i = 0; i < 42; i++) {
+    const s = STARS[i];
+    const alpha = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * s.spd * 1.4 + s.ph));
+    drawFourStar(s.x, s.y, s.r * 0.85, s.gold ? "#ffe888" : "#80f2ff", alpha, t * 0.2);
+  }
+  // Periodic diagonal anime shooting star across sky
+  const starCycle = (t * 0.55) % 1.0;
+  if (starCycle < 0.38) {
+    const su = starCycle / 0.38;
+    const sx = 200 + su * 2100, sy = 120 + su * 540;
+    const sg = ctx.createLinearGradient(sx, sy, sx - 260, sy - 68);
+    sg.addColorStop(0, "rgba(255, 255, 255, 0.92)"); sg.addColorStop(1, "rgba(120, 240, 255, 0)");
+    ctx.strokeStyle = sg; ctx.lineWidth = 4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 260, sy - 68); ctx.stroke();
+    drawFourStar(sx, sy, 22, "#ffffff", 0.95);
+  }
+
+  // Soft-Feathered Sweeping Volumetric Concert Spotlights!
+  for (let s = 0; s < 4; s++) {
+    const sx = (s < 2) ? (220 + s * 280) : (W - 220 - (s - 2) * 280);
+    const swing = Math.sin(t * 1.15 + s * 1.6) * 420;
+    const col = (s % 2 === 0) ? "rgba(92, 238, 255," : (isRhythm ? "rgba(244, 134, 255," : "rgba(165, 200, 255,");
+    drawSoftBeam(sx, 70, W*0.5 + swing, 480, col, 0.30);
+  }
+
+  // GIANT GLOWING REAL-TIME 32-BAND AUDIO-REACTIVE SPECTRUM HALO BEHIND DEEPSEEK!!
+  const cx = W * 0.5, cy = H * 0.46;
+  const rBase = 470 + audio.bass * 45;
+  ctx.save(); ctx.translate(cx, cy);
+  ctx.strokeStyle = "rgba(116, 242, 255, 0.62)"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(0, 0, rBase - 14, 0, Math.PI * 2); ctx.stroke();
+  ctx.save(); ctx.rotate(t * 0.25);
+  ctx.strokeStyle = "rgba(255, 228, 128, 0.44)"; ctx.lineWidth = 3; ctx.setLineDash([22, 18]);
+  ctx.beginPath(); ctx.arc(0, 0, rBase + 135, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+  // 64 symmetric radial spectrum bars pulsing to REAL FFT music!
+  const N = 64;
+  for (let i = 0; i < N; i++) {
+    const a = (i / N) * Math.PI * 2 - Math.PI / 2 + t * 0.12;
+    const binVal = audio.bins[i < 32 ? i : (63 - i)];
+    const len = 20 + binVal * 190;
+    ctx.strokeStyle = (i % 4 === 0) ? "#ffe680" : (isRhythm && i % 3 === 1 ? "#ff98f0" : "#6cf2ff");
+    ctx.lineWidth = 7; ctx.lineCap = "round";
+    ctx.globalAlpha = 0.74 + binVal * 0.26;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * rBase, Math.sin(a) * rBase);
+    ctx.lineTo(Math.cos(a) * (rBase + len), Math.sin(a) * (rBase + len));
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Perspective glowing concert floor reflection disc + luminous aqua pool
+  const poolG = ctx.createRadialGradient(W*0.5, 1300, 40, W*0.5, 1300, 680);
+  poolG.addColorStop(0, "rgba(88, 236, 255, 0.34)"); poolG.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = poolG; ctx.fillRect(W*0.5 - 700, 1080, 1400, 360);
+  ctx.save(); ctx.translate(W*0.5, 1300); ctx.scale(1, 0.22);
+  ctx.rotate(-t * 0.32);
+  ctx.strokeStyle = "rgba(104, 242, 255, 0.58)"; ctx.lineWidth = 10; ctx.setLineDash([45, 24]);
+  ctx.beginPath(); ctx.arc(0, 0, 560, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+
+  // Swaying Japanese Live Concert Penlight Glows along bottom-left & bottom-right corners!
+  for (let k = 0; k < 12; k++) {
+    const isRight = k >= 6;
+    const idx = k % 6;
+    const px = isRight ? (W - 110 - idx * 88) : (110 + idx * 88);
+    const py = H - 24 - (idx % 3) * 26;
+    const sway = Math.sin(t * 4.2 + k * 0.85) * 0.38;
+    const pCol = (k % 3 === 0) ? "#6cf2ff" : (k % 3 === 1 ? "#ffe270" : (isRhythm ? "#ff8cf2" : "#70a8ff"));
+    ctx.save(); ctx.translate(px, py); ctx.rotate(sway);
+    const lg = ctx.createRadialGradient(0, -60, 4, 0, -60, 78);
+    lg.addColorStop(0, pCol); lg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.globalAlpha = 0.42; ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(0, -60, 78, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 0.72; ctx.strokeStyle = pCol; ctx.lineWidth = 11; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -82); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Drifting glowing sakura-aqua & gold light petals in background!
+  for (let i = 0; i < 48; i++) {
+    const p = PETALS[i];
+    const px = (p.x + t * p.vx) % (W + 120) - 60;
+    const py = (p.y + t * p.vy) % (H + 120) - 60;
+    ctx.save(); ctx.translate(px, py); ctx.rotate(p.rot + t * p.rv);
+    ctx.fillStyle = p.col; ctx.globalAlpha = 0.60;
+    ctx.beginPath(); ctx.ellipse(0, 0, p.sz, p.sz * 0.42, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawAct6_BlueprintCAD(f, audio) {
+  const t = (f - 2138) / 30.0;
+  const g = ctx.createRadialGradient(W*0.5, H*0.48, 80, W*0.5, H*0.48, 1650);
+  g.addColorStop(0, "#0c2d64"); g.addColorStop(0.6, "#06193e"); g.addColorStop(1, "#020a1e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Dual-scale crisp architectural CAD grid
+  ctx.strokeStyle = "rgba(80, 210, 255, 0.08)"; ctx.lineWidth = 1.5;
+  for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  ctx.strokeStyle = "rgba(90, 224, 255, 0.18)"; ctx.lineWidth = 2.5;
+  for (let x = 0; x < W; x += 240) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 240) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  // Rotating technical reticle behind her
+  ctx.save(); ctx.translate(W*0.5, H*0.48);
+  ctx.strokeStyle = "rgba(104, 240, 255, 0.30)"; ctx.lineWidth = 3;
+  ctx.save(); ctx.rotate(t * 0.22); ctx.setLineDash([48, 22, 10, 22]);
+  ctx.beginPath(); ctx.arc(0, 0, 520, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  ctx.save(); ctx.rotate(-t * 0.16); ctx.setLineDash([16, 16]);
+  ctx.beginPath(); ctx.arc(0, 0, 620, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  ctx.restore();
+
+  // Left-margin Tokyo Mecha/3D Rig Telemetry Panel (keeps center 100% open for X-Ray model!)
+  ctx.save();
+  drawRoundRect(74, 150, 460, 490, 20);
+  ctx.fillStyle = "rgba(6, 22, 56, 0.62)"; ctx.fill();
+  ctx.strokeStyle = "rgba(96, 234, 255, 0.42)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.font = "700 22px Consolas, monospace"; ctx.fillStyle = "#76f2ff";
+  ctx.fillText("RIG TELEMETRY // 190 BONES", 104, 198);
+  ctx.strokeStyle = "rgba(96, 234, 255, 0.24)";
+  ctx.beginPath(); ctx.moveTo(104, 218); ctx.lineTo(504, 218); ctx.stroke();
+  const specs = [
+    ["FULLBODY IK", "ACTIVE", 0.92],
+    ["ARKIT 52 FACE", "0-SCRIPT", 0.88],
+    ["WHALE TAIL", "39 BONES", 0.84],
+    ["SKIRT LIMIT", "32 BONES", 0.78],
+    ["HAIR HERO", "550K POLY", 0.96]
+  ];
+  specs.forEach(([k, v, pct], idx) => {
+    const sy = 264 + idx * 62;
+    ctx.font = "600 19px Consolas, monospace"; ctx.fillStyle = "rgba(180, 236, 255, 0.88)";
+    ctx.fillText(k, 104, sy);
+    ctx.fillStyle = "#ffe47a"; ctx.fillText(v, 385, sy);
+    ctx.fillStyle = "rgba(80, 200, 255, 0.18)"; ctx.fillRect(104, sy + 12, 396, 8);
+    ctx.fillStyle = "#5eeeff"; ctx.fillRect(104, sy + 12, 396 * clamp(pct + Math.sin(t*2 + idx)*0.04, 0.2, 1), 8);
+  });
+  // Live FFT oscilloscope inside left panel
+  ctx.strokeStyle = "#6cf4ff"; ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  for (let i = 0; i < 32; i++) {
+    const ox = 104 + (i / 31) * 396;
+    const oy = 602 - audio.bins[i] * 48;
+    if (i === 0) ctx.moveTo(ox, oy); else ctx.lineTo(ox, oy);
+  }
+  ctx.stroke();
+
+  // Right-margin compact technical blueprint callout box
+  drawRoundRect(W - 534, 720, 460, 270, 20);
+  ctx.fillStyle = "rgba(6, 22, 56, 0.58)"; ctx.fill();
+  ctx.strokeStyle = "rgba(96, 234, 255, 0.38)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.font = "700 22px Consolas, monospace"; ctx.fillStyle = "#76f2ff";
+  ctx.fillText("SHADER // ANIME CEL + RIM", W - 504, 768);
+  ctx.font = "600 20px Consolas, monospace"; ctx.fillStyle = "rgba(190, 238, 255, 0.84)";
+  ctx.fillText("QUAD TOPOLOGY : 100% CLEAN", W - 504, 822);
+  ctx.fillText("EYELID CURVE  : 40° 2-STAGE", W - 504, 864);
+  ctx.fillText("LIP TINT NODE : NATIVE C++", W - 504, 906);
+  ctx.fillText("LITE BRANCH   : 100K VRM READY", W - 504, 948);
+  ctx.restore();
+
+  // Top coordinate ruler bar
+  ctx.fillStyle = "rgba(104, 236, 255, 0.48)"; ctx.font = "600 20px Consolas, monospace";
+  for (let x = 120; x < W - 120; x += 240) {
+    ctx.fillRect(x, 22, 2, 18);
+    ctx.fillText(`X:${String(x).padStart(4,"0")}`, x + 8, 38);
+  }
+}
+
+function drawAct7A_SunlitOutro(f) {
+  const t = (f - 2419) / 30.0;
+  const g = ctx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, "#f6fcff"); g.addColorStop(0.5, "#d6f1ff"); g.addColorStop(1, "#6ec8ff");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Warm golden-aqua anime sunflare in upper right!
+  const sg = ctx.createRadialGradient(W*0.86, 120, 40, W*0.86, 120, 880);
+  sg.addColorStop(0, "rgba(255, 250, 220, 0.72)"); sg.addColorStop(0.4, "rgba(160, 236, 255, 0.26)"); sg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H);
+  drawHalftoneCorner(W - 100, 120, 580, "rgba(255, 255, 255, 0.55)");
+  drawHalftoneCorner(160, H - 100, 520, "rgba(32, 134, 252, 0.12)");
+  drawWhaleSilhouette(W * 0.62, 260 + Math.sin(t * 0.7) * 14, 1.05, 0.10, "#1676f2");
+  // Soft sunlit ocean waves gliding at bottom
+  for (let w = 0; w < 3; w++) {
+    ctx.fillStyle = `rgba(38, 148, 255, ${0.09 + w * 0.05})`;
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 40) {
+      const y = 1120 + w * 72 + Math.sin(x * 0.0028 + t * 1.1 + w * 1.4) * 32;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  }
+  for (let i = 0; i < 16; i++) {
+    const b = BUBBLES[i];
+    const by = H + 60 - ((b.y + t * b.spd * 0.5) % (H + 120));
+    drawSoapBubble(b.x, by, b.r * 0.62, 0.34);
+  }
+  drawContactShadow(W * 0.72, 1320, 290, 58, 0.20);
+  for (let i = 0; i < 28; i++) {
+    const s = STARS[i];
+    drawFourStar(s.x, s.y + Math.sin(t + s.ph)*18, s.r, s.gold ? "#ffcf48" : "#34b6ff", 0.56);
+  }
+}
+
+function drawAct7B_CoderDesktop(f) {
+  const i = f - 2588;
+  // First 9 frames: sleek dark comedic beat
+  if (i < 9) {
+    ctx.fillStyle = "#040d22"; ctx.fillRect(0, 0, W, H); return;
+  }
+  // Anime Developer Desktop Wallpaper + Authentic VS Code IDE Window!
+  const g = ctx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, "#0b2454"); g.addColorStop(0.55, "#154692"); g.addColorStop(1, "#0b1c44");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const wg = ctx.createRadialGradient(W*0.5, H*0.42, 60, W*0.5, H*0.42, 1180);
+  wg.addColorStop(0, "rgba(72, 224, 255, 0.28)"); wg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = wg; ctx.fillRect(0, 0, W, H);
+
+  // Mock VS Code Editor Window behind DeepSeek!
+  drawRoundRect(160, 76, 2240, 1210, 24);
+  ctx.fillStyle = "rgba(12, 20, 40, 0.90)"; ctx.fill();
+  ctx.strokeStyle = "rgba(100, 205, 255, 0.42)"; ctx.lineWidth = 3; ctx.stroke();
+
+  // Left Activity Bar + File Explorer Sidebar
+  ctx.fillStyle = "rgba(18, 28, 56, 0.94)";
+  drawRoundRect(160, 138, 390, 1146, 12); ctx.fill();
+  ctx.strokeStyle = "rgba(90, 180, 255, 0.18)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(550, 138); ctx.lineTo(550, 1284); ctx.stroke();
+  ctx.font = "700 20px Consolas, monospace"; ctx.fillStyle = "#7698cc";
+  ctx.fillText("EXPLORER", 198, 188);
+  const tree = [
+    ["▼ DEEPSEEK-MAID", "#9cdcfe", 0],
+    ["  ▸ rig_190_full.blend", "#7eb2e8", 1],
+    ["  ▸ arkit_52_expr.json", "#7eb2e8", 1],
+    ["  ▸ whale_tail_sim.py", "#7eb2e8", 1],
+    ["  ★ desktop_pet.py", "#ffd86b", 1],
+    ["  ▸ model_lite_100k.vrm", "#7eb2e8", 1]
+  ];
+  ctx.font = "600 22px Consolas, monospace";
+  tree.forEach(([name, col, isFile], idx) => {
+    if (name.includes("desktop_pet.py")) {
+      ctx.fillStyle = "rgba(46, 136, 255, 0.25)";
+      ctx.fillRect(164, 212 + idx * 46 - 26, 384, 38);
+    }
+    ctx.fillStyle = col;
+    ctx.fillText(name, 198, 212 + idx * 46);
+  });
+
+  // Editor Title Bar + Tab
+  ctx.fillStyle = "rgba(22, 34, 66, 0.96)";
+  drawRoundRect(160, 76, 2240, 62, 22); ctx.fill();
+  ["#ff6c80", "#ffd25c", "#5cf2bc"].forEach((c, idx) => {
+    ctx.fillStyle = c; ctx.beginPath(); ctx.arc(204 + idx*32, 107, 9, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.font = "700 23px Consolas, monospace"; ctx.fillStyle = "#92c8ff";
+  ctx.fillText("deepseek_desktop_pet.py  —  DeepSeek-Maid Open Source Desktop Pet", 324, 115);
+
+  // Syntax-highlighted fun code lines!
+  const codeLines = [
+    ["# DeepSeek-Maid 3D Desktop Pet (Coming Next!)", "#6a9955"],
+    ["import deepseek_maid as maid", "#c586c0"],
+    ["", "#fff"],
+    ["pet = maid.spawn(model='deepseek_lite_100k.vrm', always_on_top=True)", "#9cdcfe"],
+    ["while user.is_coding():", "#c586c0"],
+    ["    pet.eye_track(mouse.position)   # 实时盯紧你的鼠标指针", "#dcdcaa"],
+    ["    if server.is_busy():", "#c586c0"],
+    ["        pet.set_expr('09_思考发呆', spinner=True, drool=True)", "#ce9178"],
+  ];
+  ctx.font = "600 29px Consolas, 'Microsoft YaHei', monospace";
+  codeLines.forEach(([line, col], idx) => {
+    ctx.fillStyle = "#486088"; ctx.fillText(String(idx + 1).padStart(2, " "), 585, 222 + idx * 54);
+    ctx.fillStyle = col; ctx.fillText(line, 650, 222 + idx * 54);
+  });
+
+  // Integrated Bottom Terminal Pane inside VS Code!
+  ctx.fillStyle = "rgba(8, 14, 30, 0.92)";
+  ctx.fillRect(552, 910, 1846, 374);
+  ctx.strokeStyle = "rgba(96, 210, 255, 0.25)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(552, 910); ctx.lineTo(2398, 910); ctx.stroke();
+  ctx.font = "700 21px Consolas, monospace"; ctx.fillStyle = "#76e8ff";
+  ctx.fillText("TERMINAL   PROBLEMS   OUTPUT   DEBUG CONSOLE", 590, 948);
+  ctx.font = "600 24px Consolas, monospace";
+  ctx.fillStyle = "#6cffcc"; ctx.fillText("[OK] Loaded deepseek_lite_100k.vrm (ARKit 52 + 190 Bones)", 590, 1004);
+  ctx.fillStyle = "#8cd8ff"; ctx.fillText("[LIVE] Eye-Tracking Cursor Daemon: ACTIVE (128 FPS)", 590, 1048);
+  ctx.fillStyle = "#ffd66b"; ctx.fillText(">>> Waiting for your next prompt...", 590, 1092);
+}
+
+// =========================================================================
+// FOREGROUND LAYER (LAYER = 'fg') — ANIMATED KINETIC SUBTITLES + BOKEH +
+// 6 SILKY CODE-RENDERED ANIME TRANSITIONS + ACT 7B LIVE MOUSE CURSOR!
+// =========================================================================
+function drawAnimeCardKinetic(f, fStart, fEnd, pillText, line1, line2) {
+  if (f < fStart || f > fEnd) return;
+  const fin  = easeOutCubic((f - fStart) / 14.0);
+  const fout = 1.0 - smoothstep(fEnd - 12, fEnd, f);
+  const alpha = fin * fout;
+  const slideX = (1.0 - fin) * -110;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(slideX, 0);
+
+  const x = 86, y = 1170, w = 1360, h = 190, r = 30;
+  // Soft shadow
+  drawRoundRect(x + 8, y + 10, w, h, r);
+  ctx.fillStyle = "rgba(6, 26, 72, 0.26)"; ctx.fill();
+  // Milky-ice translucent anime card
+  drawRoundRect(x, y, w, h, r);
+  const cg = ctx.createLinearGradient(x, y, x + w, y + h);
+  cg.addColorStop(0, "rgba(248, 253, 255, 0.90)"); cg.addColorStop(1, "rgba(216, 240, 255, 0.86)");
+  ctx.fillStyle = cg; ctx.fill();
+  ctx.strokeStyle = "rgba(32, 128, 246, 0.88)"; ctx.lineWidth = 4; ctx.stroke();
+
+  // Floating pill badge
+  ctx.font = "800 26px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  const pw = ctx.measureText(pillText).width + 64;
+  drawRoundRect(x + 34, y - 26, pw, 50, 25);
+  const pg = ctx.createLinearGradient(x + 34, 0, x + 34 + pw, 0);
+  pg.addColorStop(0, "#1870f0"); pg.addColorStop(1, "#38c4ff");
+  ctx.fillStyle = pg; ctx.fill();
+  ctx.fillStyle = "#ffffff"; ctx.fillText(pillText, x + 66, y + 8);
+
+  // Cute decorative stars at top-right of card
+  drawFourStar(x + w - 42, y + 36, 17, "#2ca4ff", 0.9);
+  drawFourStar(x + w - 74, y + 54, 10, "#ffc83d", 0.95);
+
+  ctx.font = "900 44px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#0c2860"; ctx.fillText(line1, x + 38, y + 92);
+  ctx.font = "600 28px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#2b528c"; ctx.fillText(line2, x + 40, y + 146);
+  ctx.restore();
+}
+
+function drawAct2RightProfileCard(f) {
+  const fStart = 484, fEnd = 664;
+  if (f < fStart || f > fEnd) return;
+  const fin  = easeOutCubic((f - fStart) / 16.0);
+  const fout = 1.0 - smoothstep(fEnd - 12, fEnd, f);
+  ctx.save();
+  ctx.globalAlpha = fin * fout;
+  ctx.translate((1 - fin) * 120, 0);
+  const x = 1650, y = 268, w = 815, h = 570, r = 34;
+  drawRoundRect(x + 8, y + 12, w, h, r);
+  ctx.fillStyle = "rgba(8, 32, 82, 0.22)"; ctx.fill();
+  drawRoundRect(x, y, w, h, r);
+  const cg = ctx.createLinearGradient(x, y, x + w, y + h);
+  cg.addColorStop(0, "rgba(250, 254, 255, 0.90)"); cg.addColorStop(1, "rgba(218, 242, 255, 0.86)");
+  ctx.fillStyle = cg; ctx.fill();
+  ctx.strokeStyle = "rgba(32, 128, 246, 0.85)"; ctx.lineWidth = 4; ctx.stroke();
+
+  drawRoundRect(x + 36, y - 26, 330, 52, 26);
+  const pg = ctx.createLinearGradient(x + 36, 0, x + 366, 0);
+  pg.addColorStop(0, "#1870f0"); pg.addColorStop(1, "#38c4ff");
+  ctx.fillStyle = pg; ctx.fill();
+  ctx.font = "800 26px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#fff"; ctx.fillText("✦ 折腾百版的小分享", x + 68, y + 9);
+
+  drawFourStar(x + w - 42, y + 40, 18, "#2ca4ff", 0.9);
+  drawFourStar(x + w - 74, y + 60, 11, "#ffc83d", 0.95);
+
+  ctx.font = "900 44px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#0b265c"; ctx.fillText("DeepSeek-娘 · 3D 角色", x + 40, y + 100);
+
+  const rows = [
+    ["✦ 190 根完整骨骼", "支持全身 IK 贴地与十指动作"],
+    ["✦ 真 3D 嘴周 & 曲面眨眼", "全角度贴合不浮空，带可调唇色"],
+    ["✦ 39 骨大鲸尾 + 防穿模裙摆", "日常走跑跳和转圈尽量自然垂坠"],
+    ["✦ 零脚本原生驱动", "Blender 打开就能直接调表情和玩"]
+  ];
+  rows.forEach(([t1, t2], idx) => {
+    const ry = y + 178 + idx * 96;
+    ctx.font = "800 32px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#1466dc"; ctx.fillText(t1, x + 42, ry);
+    ctx.font = "600 26px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#325890"; ctx.fillText(t2, x + 76, ry + 38);
+  });
+  ctx.restore();
+}
+
+function drawAct7OutroCard(f) {
+  const fStart = 2428, fEnd = 2578;
+  if (f < fStart || f > fEnd) return;
+  const fin = easeOutCubic((f - fStart) / 16.0);
+  const fout = 1.0 - smoothstep(fEnd - 12, fEnd, f);
+  ctx.save(); ctx.globalAlpha = fin * fout; ctx.translate((1 - fin) * -100, 0);
+  const x = 96, y = 210, w = 1230, h = 820, r = 38;
+  drawRoundRect(x + 10, y + 14, w, h, r);
+  ctx.fillStyle = "rgba(8, 32, 82, 0.22)"; ctx.fill();
+  drawRoundRect(x, y, w, h, r);
+  const cg = ctx.createLinearGradient(x, y, x + w, y + h);
+  cg.addColorStop(0, "rgba(250, 254, 255, 0.92)"); cg.addColorStop(1, "rgba(220, 242, 255, 0.88)");
+  ctx.fillStyle = cg; ctx.fill();
+  ctx.strokeStyle = "rgba(32, 128, 246, 0.88)"; ctx.lineWidth = 4.5; ctx.stroke();
+
+  drawRoundRect(x + 44, y - 28, 345, 56, 28);
+  const pg = ctx.createLinearGradient(x + 44, 0, x + 389, 0);
+  pg.addColorStop(0, "#1870f0"); pg.addColorStop(1, "#38c4ff");
+  ctx.fillStyle = pg; ctx.fill();
+  ctx.font = "800 27px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#fff"; ctx.fillText("✦ 玩家自制 · 免费分享", x + 76, y + 10);
+
+  drawFourStar(x + w - 48, y + 48, 22, "#2ca4ff", 0.9);
+  drawFourStar(x + w - 84, y + 72, 12, "#ffc83d", 0.95);
+
+  ctx.font = "900 58px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#0a255a"; ctx.fillText("DeepSeek-娘 3D 角色分享", x + 48, y + 124);
+
+  const items = [
+    ["✦ 为什么做这个模型？",
+     "开源社区已经有很多很棒的 DeepSeek 衍生，我也是出于热爱自己慢慢磨了",
+     "一个版本，分享出来给同样喜欢折腾 3D / MMD 的小伙伴一起玩～"],
+    ["✦ 打开就能直接玩",
+     "自带 16 套中文一键表情面板、ARKit 52 口型与多套动捕动作，零脚本依赖",
+     ""],
+    ["✦ 欢迎交流与三连",
+     "如果觉得可爱或者有意思，欢迎点个赞支持一下！",
+     "有改进建议也欢迎在评论区告诉我～"]
+  ];
+  let yy = y + 232;
+  items.forEach(([h1, l1, l2]) => {
+    ctx.font = "800 34px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#1466dc"; ctx.fillText(h1, x + 48, yy);
+    ctx.font = "600 28px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#2d528a"; ctx.fillText(l1, x + 82, yy + 48);
+    if (l2) ctx.fillText(l2, x + 82, yy + 88);
+    yy += l2 ? 196 : 165;
+  });
+  ctx.restore();
+}
+
+function drawAct6LayerTag(f) {
+  if (f < 2142 || f > 2414) return;
+  const rel = (f - 2138) / 30.0;
+  let txt = "01  白模与拓扑";
+  if (rel >= 6.4) txt = "03  最终三渲二";
+  else if (rel >= 2.9) txt = "02  190 根骨骼透视";
+  ctx.save();
+  drawRoundRect(1975, 82, 490, 96, 26);
+  ctx.fillStyle = "rgba(246, 252, 255, 0.90)"; ctx.fill();
+  ctx.strokeStyle = "#2892ff"; ctx.lineWidth = 4; ctx.stroke();
+  ctx.font = "800 34px 'Noto Sans SC', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#0b2a64"; ctx.fillText(txt, 2020, 144);
+  drawFourStar(2430, 114, 14, "#ffc83d", 0.95);
+  ctx.restore();
+}
+
+// =========================================================================
+// 6 SILKY CODE-RENDERED ANIME TRANSITIONS (IN FOREGROUND LAYER!)
+// =========================================================================
+function drawTransitions(f) {
+  // T1: Act 1C -> Act 2 (center f=356, span 347..365): Deep-Sea Aqua Bubble & Starlight Curtain!
+  if (f >= 347 && f <= 365) {
+    const u = (f - 347) / 18.0, bell = Math.sin(Math.PI * u);
+    const wy = H * (1.25 - 1.55 * u);
+    const g = ctx.createLinearGradient(0, wy, 0, wy + 980);
+    g.addColorStop(0, `rgba(145, 244, 255, ${0.90 * bell})`);
+    g.addColorStop(0.5, `rgba(42, 152, 255, ${0.95 * bell})`);
+    g.addColorStop(1, `rgba(16, 78, 210, ${0.88 * bell})`);
+    ctx.fillStyle = g; ctx.fillRect(0, wy, W, 980);
+    for (let k = 0; k < 44; k++) {
+      const b = BUBBLES[k];
+      const by = H + 280 - u * (H + 900) * (0.85 + (k % 5) * 0.08) + (k % 7) * 55;
+      drawSoapBubble(b.x, by, b.r * 2.4, 0.85 * bell);
+    }
+    for (let s = 0; s < 10; s++) {
+      drawFourStar(200 + s*240, wy + 120 + (s%3)*95, 54 * bell, "#fff6c8", bell, u * 1.4);
+    }
+  }
+  // T2: Act 2 -> Act 3 (center f=675, span 667..683): 3-Layer Cobalt/Aqua/White Anime Diagonal Speed-Slash!
+  if (f >= 667 && f <= 683) {
+    const u = (f - 667) / 16.0;
+    [[-0.08, 960, "#1258e2"], [0.0, 680, "#50d8ff"], [0.06, 340, "#ffffff"]].forEach(([off, rw, col]) => {
+      const uu = clamp((u - off) / 0.90, 0, 1);
+      const cx = -900 + uu * (W + 2400);
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(cx - rw/2 + 420, 0); ctx.lineTo(cx + rw/2 + 420, 0);
+      ctx.lineTo(cx + rw/2 - 420, H); ctx.lineTo(cx - rw/2 - 420, H);
+      ctx.closePath(); ctx.fill();
+    });
+  }
+  // T3: Act 3 -> Act 4 (center f=1125, span 1117..1133): Cascading Origami Diamond Grid!
+  if (f >= 1117 && f <= 1133) {
+    const u = (f - 1117) / 16.0;
+    const cols = 8, rows = 5, cw = W / cols, ch = H / rows;
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const d = (c / cols) * 0.28 + (r / rows) * 0.14;
+      const lu = clamp((u - d * 0.5) / (1 - d * 0.5), 0, 1);
+      const sz = Math.sin(Math.PI * lu) * 1.18;
+      if (sz > 0.04) {
+        const cx = (c + 0.5) * cw, cy = (r + 0.5) * ch, rx = cw * 0.72 * sz, ry = ch * 0.72 * sz;
+        ctx.fillStyle = (r + c) % 2 === 0 ? "#1a72f2" : "#64e0ff";
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - ry); ctx.lineTo(cx + rx, cy); ctx.lineTo(cx, cy + ry); ctx.lineTo(cx - rx, cy);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+  }
+  // T4: Act 4 -> Act 5 Chorus Drop (center f=1575, span 1566..1584): Radiant Starlight Supernova Bloom!
+  if (f >= 1566 && f <= 1584) {
+    const u = (f - 1566) / 18.0, bell = Math.sin(Math.PI * u);
+    ctx.fillStyle = `rgba(226, 250, 255, ${0.92 * Math.pow(bell, 1.5)})`; ctx.fillRect(0, 0, W, H);
+    drawFourStar(W/2, H/2, 1720 * bell, "#5ce6ff", 0.92 * bell, u * 0.35);
+    drawFourStar(W/2, H/2, 1180 * bell, "#ffffff", bell, u * 0.35);
+    for (let k = 0; k < 8; k++) {
+      const a = k * Math.PI / 4 + u * 0.7, dist = 180 + u * 1180;
+      drawFourStar(W/2 + Math.cos(a)*dist, H/2 + Math.sin(a)*dist, 78 * bell, "#ffe06b", bell);
+    }
+  }
+  // T5: Act 5 -> Act 6 X-Ray (center f=2138, span 2130..2146): Cyber Laser Scanline Sweep!
+  if (f >= 2130 && f <= 2146) {
+    const u = (f - 2130) / 16.0;
+    const cx = -300 + u * (W + 600);
+    const sg = ctx.createLinearGradient(cx - 460, 0, cx + 460, 0);
+    sg.addColorStop(0, "rgba(40,220,255,0)"); sg.addColorStop(0.5, "rgba(86,244,255,0.95)"); sg.addColorStop(1, "rgba(40,220,255,0)");
+    ctx.fillStyle = sg; ctx.fillRect(cx - 460, 0, 920, H);
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(cx - 10, 0, 20, H);
+  }
+  // T6: Act 6 -> Act 7 Outro (center f=2419, span 2410..2428): Dreamy Sunlit Ocean-Mist Bokeh Dissolve!
+  if (f >= 2410 && f <= 2428) {
+    const u = (f - 2410) / 18.0, bell = Math.sin(Math.PI * u);
+    ctx.fillStyle = `rgba(240, 251, 255, ${0.88 * Math.pow(bell, 1.3)})`; ctx.fillRect(0, 0, W, H);
+    for (let k = 0; k < 14; k++) {
+      const a = k * 0.45, rx = W/2 + (320 + k*65)*Math.cos(a + u*0.5), ry = H/2 + (170 + k*35)*Math.sin(a + u*0.5);
+      drawSoapBubble(rx, ry, (75 + (k%4)*48) * bell, 0.72 * bell);
+    }
+  }
+}
+
+function drawForeground(f, audio) {
+  ctx.clearRect(0, 0, W, H);
+  const t = f / 30.0;
+
+  // 1. Subtle soft out-of-focus foreground bokeh petals drifting gently in front of DeepSeek (Act 2..7A)
+  if (f >= 84 && f < 2588) {
+    for (let i = 0; i < 14; i++) {
+      const b = FG_BOKEH[i];
+      const bx = (b.x + t * b.vx + W * 4) % W;
+      const by = (b.y + t * b.vy + H * 4) % H;
+      // Keep center face clear!
+      if (Math.hypot(bx - W*0.5, by - H*0.48) < 520) continue;
+      const bg = ctx.createRadialGradient(bx, by, 2, bx, by, b.r);
+      bg.addColorStop(0, "rgba(200, 248, 255, 0.24)");
+      bg.addColorStop(0.65, "rgba(110, 224, 255, 0.08)");
+      bg.addColorStop(1, "rgba(110, 224, 255, 0)");
+      ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(bx, by, b.r, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // 2. Player-Sharing Stylized Anime Kinetic Subtitles!
+  drawAnimeCardKinetic(f, 94, 272, "✦ 深度思考中...", "「服务器繁忙，请稍后再试……」", "用 Blender 自己慢慢捏了个 DeepSeek 鲸鱼女仆小人，分享一下折腾成果～");
+  drawAct2RightProfileCard(f);
+  drawAnimeCardKinetic(f, 684, 835, "✦ 表情 & 口型小展示", "随手捏了十几种日常 & 梗图颜艺 ～", "支持一键中文表情面板、ARKit 52 口型与两段式曲面眨眼");
+  drawAnimeCardKinetic(f, 1134, 1254, "✦ 跑跳动态测试", "套了点日常跑跳动捕测试一下 ～", "重点看看裙摆防穿模、长卷发和大鲸尾动起来自不自然");
+  drawAnimeCardKinetic(f, 1586, 1682, "✦ 深海舞台时间 ♪", "既然都绑好了，请她跳一段吧！", "深海星轨舞台 × 飘逸甩发与实时音频光环");
+  drawAnimeCardKinetic(f, 2146, 2406, "✦ 拆开看看里面", "一镜到底：白模拓扑 → 190 骨骼 → 最终渲染", "纯原生绑定即开即用，顺便也备了 10 万面轻量化分支");
+  drawAct6LayerTag(f);
+  drawAct7OutroCard(f);
+
+  // 3. Act 7B Desktop Taskbar + Live Animated Glowing Mouse Cursor + Easter Egg Caption!
+  if (f >= 2597) {
+    // Sleek frosted desktop taskbar right at bottom edge (DeepSeek peeks up from behind it!)
+    ctx.fillStyle = "rgba(10, 20, 44, 0.86)"; ctx.fillRect(0, H - 72, W, 72);
+    ctx.fillStyle = "rgba(100, 224, 255, 0.45)"; ctx.fillRect(0, H - 72, W, 2);
+    // Cute taskbar icons
+    for (let k = 0; k < 5; k++) {
+      drawRoundRect(W/2 - 140 + k*64, H - 56, 44, 44, 10);
+      ctx.fillStyle = k === 2 ? "#32b4ff" : "rgba(255,255,255,0.22)"; ctx.fill();
+    }
+    // Live animated glowing anime mouse cursor circling in front of DeepSeek (exact sync to her eye-tracking!)
+    const i = f - 2588;
+    if (i >= 23) {
+      const tw = (i - 23) / 30.0;
+      const mx = W * 0.5 + Math.sin(tw * 3.2) * 560;
+      const my = H * 0.44 - Math.cos(tw * 3.2) * 145;
+      // Glowing cursor trail ring
+      const mg = ctx.createRadialGradient(mx, my, 4, mx, my, 46);
+      mg.addColorStop(0, "rgba(100, 244, 255, 0.85)"); mg.addColorStop(1, "rgba(100, 244, 255, 0)");
+      ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(mx, my, 46, 0, Math.PI * 2); ctx.fill();
+      // Crisp white pointer arrow
+      ctx.save(); ctx.translate(mx, my);
+      ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "#0a3280"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 46); ctx.lineTo(13, 35); ctx.lineTo(24, 52); ctx.lineTo(31, 47); ctx.lineTo(20, 31); ctx.lineTo(35, 30); ctx.closePath();
+      ctx.fill(); ctx.stroke(); ctx.restore();
+    }
+    // Easter Egg Teaser Banner above taskbar!
+    const fe = easeOutCubic((f - 2604) / 14.0) * (1.0 - smoothstep(2686, 2699, f));
+    if (fe > 0.01) {
+      ctx.save(); ctx.globalAlpha = fe;
+      const ex = 380, ey = 1178, ew = 1800, eh = 152;
+      drawRoundRect(ex, ey, ew, eh, 30);
+      ctx.fillStyle = "rgba(248, 253, 255, 0.92)"; ctx.fill();
+      ctx.strokeStyle = "#2288f8"; ctx.lineWidth = 4; ctx.stroke();
+      drawRoundRect(ex + 38, ey - 24, 245, 48, 24);
+      ctx.fillStyle = "#1a76f4"; ctx.fill();
+      ctx.font = "800 25px 'Noto Sans SC', 'Microsoft YaHei', sans-serif"; ctx.fillStyle = "#fff";
+      ctx.fillText("✦ 下期小预告", ex + 74, ey + 9);
+      ctx.font = "900 44px 'Noto Sans SC', 'Microsoft YaHei', sans-serif"; ctx.fillStyle = "#0b2862";
+      ctx.fillText("打算把她做成开源 3D 桌面宠物陪你写代码！点个关注蹲一下 ～", ex + 44, ey + 98);
+      ctx.restore();
+    }
+  }
+
+  // 4. All 6 Code-Rendered Anime Transitions!
+  drawTransitions(f);
+
+  // 5. Clean fade-in at very start & smooth fade-out at very end!
+  if (f < 8) {
+    ctx.fillStyle = `rgba(4, 12, 32, ${1 - f / 8})`; ctx.fillRect(0, 0, W, H);
+  } else if (f > 2688) {
+    ctx.fillStyle = `rgba(4, 12, 32, ${(f - 2688) / 11})`; ctx.fillRect(0, 0, W, H);
+  }
+}
+
+window.renderFrame = function(f, layer) {
+  const audio = getAudio(f);
+  if (layer === "bg") {
+    if (f < 84)        drawAct1A_Terminal(f);
+    else if (f < 281)  drawAct1BC_DeepSeaSanctuary(f, false);
+    else if (f < 356)  drawAct1BC_DeepSeaSanctuary(f, true);
+    else if (f < 675)  drawAct2_BlueArchiveEditorial(f, audio);
+    else if (f < 1125) drawAct3_KawaiiPopSunburst(f, audio);
+    else if (f < 1575) drawAct4_SpeedHorizon(f, audio);
+    else if (f < 2138) drawAct5_ConcertPVClimax(f, audio);
+    else if (f < 2419) drawAct6_BlueprintCAD(f, audio);
+    else if (f < 2588) drawAct7A_SunlitOutro(f);
+    else               drawAct7B_CoderDesktop(f);
+  } else {
+    drawForeground(f, audio);
+  }
+  return true;
+};
+</script>
+</body>
+</html>
