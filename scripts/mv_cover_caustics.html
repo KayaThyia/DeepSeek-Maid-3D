@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 2560px; height: 1440px; overflow: hidden;
+    font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: #061622;
+  }
+  .stage { position: relative; width: 2560px; height: 1440px; overflow: hidden; }
+  /* User's exact shimmering water caustics background (upscaled crisp + subtle luminous glow) */
+  .bg-water {
+    position: absolute; inset: 0; width: 2560px; height: 1440px; object-fit: cover;
+    filter: contrast(1.06) saturate(1.12);
+    z-index: 1;
+  }
+  /* Subtle warm-aqua underwater atmospheric glow directly behind her torso */
+  .water-halo {
+    position: absolute; inset: 0; z-index: 2; pointer-events: none;
+    background:
+      radial-gradient(ellipse 980px 760px at 54% 48%, rgba(255, 252, 232, 0.22) 0%, rgba(120, 232, 255, 0.12) 48%, transparent 78%),
+      radial-gradient(ellipse 1400px 900px at 50% 50%, transparent 52%, rgba(2, 14, 26, 0.42) 100%);
+  }
+  /* Soft submerged shadow projected onto the bright caustic water floor beneath her */
+  .char-shadow {
+    position: absolute; left: 26px; top: 44px; width: 2560px; height: 1440px; object-fit: contain;
+    filter: brightness(0) blur(28px);
+    opacity: 0.48;
+    z-index: 3;
+  }
+  /* Our exact auto-aligned 2K Orthographic sunlit-caustic 3D character! */
+  .char-main {
+    position: absolute; inset: 0; width: 2560px; height: 1440px; object-fit: contain;
+    filter: drop-shadow(0 0 26px rgba(175, 245, 255, 0.34));
+    z-index: 4;
+  }
+  /* Delicate screen-blended caustic shimmer kissing her hair tips & dress edges so she melts into the water! */
+  .caustic-kiss {
+    position: absolute; inset: 0; width: 2560px; height: 1440px; object-fit: cover;
+    mix-blend-mode: screen;
+    opacity: 0.15;
+    z-index: 5;
+    pointer-events: none;
+  }
+  /* Floating luminous underwater light motes & delicate bubbles */
+  .particles { position: absolute; inset: 0; z-index: 6; pointer-events: none; }
+
+  /* Luxury Kyoto-Animation / Cinema PV Cover Typography (kept cleanly in outer dark-teal corners!) */
+  .ui-layer { position: absolute; inset: 0; z-index: 8; pointer-events: none; }
+  body.clean .ui-layer { display: none; }
+
+  .top-pill {
+    position: absolute; top: 68px; left: 84px;
+    display: inline-flex; align-items: center; gap: 14px;
+    padding: 15px 38px; border-radius: 999px;
+    background: rgba(7, 28, 46, 0.72);
+    border: 2.5px solid rgba(158, 242, 255, 0.62);
+    color: #e6fbff; font-size: 30px; font-weight: 800; letter-spacing: 2.5px;
+    box-shadow: 0 10px 30px rgba(0, 12, 24, 0.45), 0 0 22px rgba(110, 236, 255, 0.22);
+    backdrop-filter: blur(8px);
+  }
+  .top-right-tag {
+    position: absolute; top: 76px; right: 86px;
+    font-family: Bahnschrift, Consolas, sans-serif; font-size: 26px; font-weight: 700;
+    color: rgba(212, 248, 255, 0.82); letter-spacing: 5px;
+    text-shadow: 0 2px 12px rgba(0, 14, 28, 0.75);
+  }
+  .title-block {
+    position: absolute; right: 90px; bottom: 72px; text-align: right;
+  }
+  .t-eyebrow {
+    font-family: Bahnschrift, sans-serif; font-size: 28px; font-weight: 700;
+    color: #9ef2ff; letter-spacing: 6px; margin-bottom: 10px;
+    text-shadow: 0 4px 16px rgba(2, 16, 30, 0.85);
+  }
+  .t-main {
+    font-size: 132px; font-weight: 900; color: #ffffff; letter-spacing: 4px; line-height: 1.04;
+    text-shadow:
+      0 10px 32px rgba(2, 14, 28, 0.88),
+      0 0 34px rgba(130, 240, 255, 0.55),
+      0 0 12px rgba(255, 248, 210, 0.35);
+  }
+  .t-main span { color: #8af4ff; }
+  .t-sub {
+    margin-top: 18px; display: inline-block;
+    padding: 13px 36px; border-radius: 999px;
+    background: rgba(6, 24, 42, 0.74);
+    border: 2.5px solid rgba(154, 240, 255, 0.52);
+    color: #e4f9ff; font-size: 32px; font-weight: 700; letter-spacing: 1.5px;
+    box-shadow: 0 10px 26px rgba(0, 12, 24, 0.52);
+  }
+  .frame {
+    position: absolute; inset: 32px; border-radius: 26px;
+    border: 2.5px solid rgba(180, 244, 255, 0.36);
+  }
+
+  /* 50/50 Reference Alignment Check Mode */
+  .ref-ghost {
+    position: absolute; inset: 0; width: 2560px; height: 1440px; object-fit: contain;
+    opacity: 0; z-index: 20; pointer-events: none;
+  }
+  body.align .ref-ghost { opacity: 0.45; }
+  body.align .ui-layer { display: none; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <img class="bg-water" src="file:///C:/Users/18210/.gemini/antigravity/brain/75dbf38f-1f03-4e4f-8dc9-f0843d62b01c/.user_uploaded/media_1795818367066_f2258dfb.jpg" />
+  <div class="water-halo"></div>
+  <img class="char-shadow" src="cover_rgba/coverG_caustics_rgba.png" />
+  <img class="char-main" src="cover_rgba/coverG_caustics_rgba.png" />
+  <img class="caustic-kiss" src="file:///C:/Users/18210/.gemini/antigravity/brain/75dbf38f-1f03-4e4f-8dc9-f0843d62b01c/.user_uploaded/media_1795818367066_f2258dfb.jpg" />
+
+  <svg class="particles" width="2560" height="1440">
+    <!-- Sparkling translucent water bubbles & caustic light stars -->
+    <circle cx="290" cy="420" r="38" fill="rgba(210,250,255,0.14)" stroke="rgba(220,252,255,0.58)" stroke-width="2.5" />
+    <circle cx="405" cy="290" r="18" fill="rgba(255,250,220,0.22)" stroke="rgba(255,255,255,0.65)" stroke-width="2" />
+    <circle cx="2240" cy="360" r="46" fill="rgba(210,250,255,0.12)" stroke="rgba(220,252,255,0.55)" stroke-width="2.5" />
+    <circle cx="2350" cy="510" r="22" fill="rgba(255,250,220,0.18)" stroke="rgba(255,255,255,0.62)" stroke-width="2" />
+    <circle cx="320" cy="1160" r="28" fill="rgba(180,244,255,0.14)" stroke="rgba(210,250,255,0.52)" stroke-width="2" />
+    <path d="M2150 220 L2160 250 L2190 260 L2160 270 L2150 300 L2140 270 L2110 260 L2140 250 Z" fill="#fff4c2" opacity="0.92" />
+    <path d="M220 760 L228 782 L250 790 L228 798 L220 820 L212 798 L190 790 L212 782 Z" fill="#9ef4ff" opacity="0.88" />
+    <path d="M1890 150 L1897 170 L1917 177 L1897 184 L1890 204 L1883 184 L1863 177 L1883 170 Z" fill="#ffffff" opacity="0.85" />
+  </svg>
+
+  <div class="ui-layer">
+    <div class="top-pill">✦ Claude × GPT × Gemini × Tripo</div>
+    <div class="top-right-tag">DEEP-SEA CAUSTICS // 3D ANIME PV</div>
+    <div class="title-block">
+      <div class="t-eyebrow">190-BONE WHALE MAID</div>
+      <div class="t-main"><span>DeepSeek</span></div>
+      <div class="t-sub">自制 3D 角色展示 × 16 套颜艺 × 真人动捕舞蹈</div>
+    </div>
+    <div class="frame"></div>
+  </div>
+
+  <img class="ref-ghost" src="file:///C:/Users/18210/.gemini/antigravity/brain/75dbf38f-1f03-4e4f-8dc9-f0843d62b01c/.user_uploaded/media_1795818311691_ee02aedc.png" />
+</div>
+<script>
+  window.setMode = function(m) {
+    document.body.className = m || "";
+  };
+</script>
+</body>
+</html>
