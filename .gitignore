@@ -1,0 +1,6 @@
+# Large binary .blend releases are distributed via GitHub Releases (not Git history)
+releases/*.blend
+releases/*.blend1
+*.blend1
+.DS_Store
+Thumbs.db
